@@ -25,6 +25,7 @@ import { listarContas, ContaSaida } from '../../servicos';
 import {
   useDadosDoMes,
   saldoPorDia,
+  contasNoGrafico,
   fracaoDisponivel,
   nivelDisponivel,
   mensagemDisponivel,
@@ -109,10 +110,15 @@ export const Inicio: React.FC = () => {
   const hojeIso = paraIso(new Date());
   const amanhaIso = paraIso(new Date(Date.now() + 24 * 60 * 60 * 1000));
 
-  // Pontos do gráfico de saldo dia a dia
+  // Pontos do gráfico de saldo dia a dia, com as contas do mês: o último ponto é o
+  // mesmo saldo disponível do card
   const pontos = useMemo(() => {
-    return saldoPorDia(estado.itens, hoje.dia);
-  }, [estado.itens, hoje.dia]);
+    return saldoPorDia(
+      estado.itens,
+      hoje.dia,
+      contasNoGrafico(contas, hoje.mes)
+    );
+  }, [estado.itens, hoje.dia, hoje.mes, contas]);
 
   // Últimos valores anotados pelo usuário (mais recentes primeiro)
   const ultimosGastos = useMemo(() => {

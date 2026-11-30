@@ -150,13 +150,51 @@ function paraResumo(s: SaldoMes): ResumoMes {
 const MENSAGEM_FALHA =
   'Não foi possível carregar seus dados agora. Verifique a internet e tente de novo.';
 
-export function saldoPorDia(itens: Lancamento[], ateDia: number): PontoSaldo[] {
+/** Conta a pagar do mês no gráfico: dia do vencimento e valor em centavos. */
+export interface ContaNoGrafico {
+  dia: number;
+  centavos: number;
+}
+
+/**
+ * Lançamento que o Vero faz sozinho ao pagar uma conta fixa (RF18). A conta já entra
+ * no saldo; como na API, o lançamento fica de fora para não descontar duas vezes.
+ */
+const ORIGEM_CONTA_AUTOMATICA = 'recorrente';
+
+/** Contas com vencimento no mês (AAAA-MM), pagas ou não, como no saldo da API. */
+export function contasNoGrafico(
+  contas: { vencimento_em: string; valor: number | string }[],
+  mes: string
+): ContaNoGrafico[] {
+  return contas
+    .filter((c) => c.vencimento_em.startsWith(`${mes}-`))
+    .map((c) => ({
+      dia: Number(c.vencimento_em.slice(8, 10)),
+      centavos: valorParaCentavos(c.valor),
+    }));
+}
+
+/**
+ * Saldo dia a dia até `ateDia` (hoje), com a mesma conta do card de saldo disponível
+ * (RF19): entradas − gastos − contas do mês. A conta entra no dia do vencimento; a que
+ * ainda vai vencer entra no ponto de hoje, porque o saldo disponível já a reserva.
+ * Assim o último ponto do gráfico é o saldo mostrado no card.
+ */
+export function saldoPorDia(
+  itens: Lancamento[],
+  ateDia: number,
+  contas: ContaNoGrafico[] = []
+): PontoSaldo[] {
   const pontos: PontoSaldo[] = [];
   let saldo = 0;
   for (let dia = 1; dia <= ateDia; dia++) {
     for (const item of itens) {
-      if (item.dia !== dia) continue;
+      if (item.dia !== dia || item.origem === ORIGEM_CONTA_AUTOMATICA) continue;
       saldo += item.tipo === 'entrada' ? item.centavos : -item.centavos;
+    }
+    for (const conta of contas) {
+      if (Math.min(conta.dia, ateDia) === dia) saldo -= conta.centavos;
     }
     pontos.push({ dia, saldo });
   }
