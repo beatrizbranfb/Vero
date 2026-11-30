@@ -115,3 +115,7 @@ class LoginBiometriaEntrada(BaseModel):
 
 class BiometriaSaida(BaseModel):
     mensagem: str
+    # Id da chave criada neste aparelho, para desativar depois (#203)
+    id_credencial: str | None = None
+    # Celular da conta, para a tela de Entrar já trazer o número
+    telefone: str | None = None

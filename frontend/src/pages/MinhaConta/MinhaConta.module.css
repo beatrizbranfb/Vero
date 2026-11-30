@@ -1,0 +1,130 @@
+.pageWrapper {
+  min-height: 100vh;
+  background-color: var(--nevoa);
+}
+
+.pageContainer {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 20px 16px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.cabecalho {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.btnVoltar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--toque-minimo);
+  padding: 8px 16px;
+  border-radius: 12px;
+  border: 2px solid #cbd5e1;
+  background-color: var(--branco);
+  color: var(--grafite-noturno);
+  font-family: var(--font-corpo);
+  font-size: 16px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btnVoltar:hover {
+  border-color: var(--violeta-vero);
+  color: var(--violeta-profundo);
+}
+
+.btnVoltar:focus-visible {
+  outline: 3px solid var(--violeta-vero);
+  outline-offset: 2px;
+}
+
+.tituloPrincipal {
+  font-family: var(--font-titulo);
+  font-size: clamp(26px, 5vw, 32px);
+  font-weight: 900;
+  color: var(--grafite-noturno);
+  margin: 4px 0 0;
+}
+
+.subtituloPrincipal {
+  font-size: 17px;
+  line-height: 1.5;
+  color: var(--ardosia);
+  margin: 0;
+}
+
+.card {
+  background-color: var(--branco);
+  border: 2px solid #e2e8f0;
+  border-radius: 20px;
+  padding: 22px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.topoCard {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.icone {
+  flex: none;
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  background-color: var(--lavanda);
+  color: var(--violeta-profundo);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tituloCard {
+  font-family: var(--font-titulo);
+  font-size: 21px;
+  font-weight: 800;
+  color: var(--grafite-noturno);
+  margin: 0 0 6px;
+}
+
+.situacao {
+  display: inline-block;
+  margin: 0;
+  padding: 2px 12px;
+  border-radius: 999px;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.situacaoAtiva {
+  background-color: var(--sucesso-fundo);
+  color: var(--sucesso-texto);
+}
+
+.situacaoDesativada {
+  background-color: #f1f5f9;
+  color: var(--ardosia);
+}
+
+.texto {
+  font-size: 17px;
+  line-height: 1.5;
+  color: var(--grafite-noturno);
+  margin: 0;
+}
+
+.nota {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ardosia);
+  margin: 0;
+}

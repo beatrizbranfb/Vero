@@ -32,6 +32,9 @@ class Message(Enum):
         "Não foi possível confirmar a digital. Tente de novo ou entre com o PIN."
     )
     BIOMETRIA_INDISPONIVEL = "A digital está indisponível agora. Entre com o PIN."
+    BIOMETRIA_NAO_ENCONTRADA = (
+        "A digital deste aparelho já não estava ativada. O PIN continua valendo."
+    )
     CODIGO_FORMATO = "O código tem 6 números."
     CODIGO_ENVIADO = (
         "Se houver uma conta com este celular, enviamos um código para o e-mail "
