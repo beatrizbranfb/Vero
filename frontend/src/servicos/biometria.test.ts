@@ -8,6 +8,7 @@ import { ErroApi, requisicao, salvarToken } from './api';
 import {
   ativarBiometria,
   biometriaAtivaNesteAparelho,
+  desativarBiometria,
   entrarComBiometria,
   jaPerguntouBiometria,
   marcarBiometriaPerguntada,
@@ -172,5 +173,84 @@ describe('serviço de biometria (RF02)', () => {
 
   it('tem uma mensagem para qualquer outro erro', () => {
     expect(mensagemErroBiometria('???')).toMatch(/PIN/);
+  });
+
+  describe('ativar e desativar depois (#203)', () => {
+    const credencialCriada = {
+      id: 'cred-123',
+      rawId: 'cred-123',
+      type: 'public-key',
+      clientExtensionResults: {},
+      response: { clientDataJSON: 'x', attestationObject: 'y' },
+    } as Awaited<ReturnType<typeof startRegistration>>;
+
+    it('ativando pela Minha conta, guarda o id da chave e o celular da API', async () => {
+      vi.mocked(startRegistration).mockResolvedValue(credencialCriada);
+      vi.mocked(requisicao)
+        .mockResolvedValueOnce({ challenge: 'abc' })
+        .mockResolvedValueOnce({
+          mensagem: 'Pronto!',
+          id_credencial: 'cred-123',
+          telefone: '5561988887777',
+        });
+
+      await expect(ativarBiometria()).resolves.toBe('Pronto!');
+
+      expect(biometriaAtivaNesteAparelho()).toBe(true);
+      expect(localStorage.getItem('vero_biometria_credencial')).toBe(
+        'cred-123'
+      );
+      // Sem o 55: a tela de Entrar usa DDD e número
+      expect(telefoneDaBiometria()).toBe('61988887777');
+    });
+
+    it('desativa apagando a chave deste aparelho no Vero', async () => {
+      localStorage.setItem('vero_biometria_ativa', 'true');
+      localStorage.setItem('vero_biometria_credencial', 'cred-123');
+      localStorage.setItem('vero_biometria_telefone', '61988887777');
+      vi.mocked(requisicao).mockResolvedValueOnce({});
+
+      await expect(desativarBiometria()).resolves.toMatch(/use o seu PIN/);
+
+      expect(vi.mocked(requisicao).mock.calls[0]).toEqual([
+        '/api/v1/auth/webauthn/cred-123',
+        { method: 'DELETE' },
+      ]);
+      expect(biometriaAtivaNesteAparelho()).toBe(false);
+      expect(localStorage.getItem('vero_biometria_credencial')).toBeNull();
+      expect(telefoneDaBiometria()).toBeNull();
+    });
+
+    it('desativa aqui mesmo se a chave já não estava no Vero', async () => {
+      localStorage.setItem('vero_biometria_ativa', 'true');
+      localStorage.setItem('vero_biometria_credencial', 'cred-123');
+      vi.mocked(requisicao).mockRejectedValueOnce(
+        new ErroApi(404, 'A digital deste aparelho já não estava ativada.')
+      );
+
+      await desativarBiometria();
+
+      expect(biometriaAtivaNesteAparelho()).toBe(false);
+    });
+
+    it('ativada antes desta versão (sem id guardado), desativa só no aparelho', async () => {
+      localStorage.setItem('vero_biometria_ativa', 'true');
+
+      await desativarBiometria();
+
+      expect(requisicao).not.toHaveBeenCalled();
+      expect(biometriaAtivaNesteAparelho()).toBe(false);
+    });
+
+    it('sem internet, continua ativada e avisa', async () => {
+      localStorage.setItem('vero_biometria_ativa', 'true');
+      localStorage.setItem('vero_biometria_credencial', 'cred-123');
+      vi.mocked(requisicao).mockRejectedValueOnce(
+        new ErroApi(0, 'Não foi possível conectar ao servidor.')
+      );
+
+      await expect(desativarBiometria()).rejects.toThrow(/conectar/);
+      expect(biometriaAtivaNesteAparelho()).toBe(true);
+    });
   });
 });

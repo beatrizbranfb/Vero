@@ -194,14 +194,31 @@ def registrar_biometria(
     sessao: Session = Depends(obter_sessao),
 ) -> BiometriaSaida:
     try:
-        biometria.registrar(sessao, usuario, dados.credencial)
+        id_credencial = biometria.registrar(sessao, usuario, dados.credencial)
     except biometria.BiometriaRecusada:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, Message.BIOMETRIA_RECUSADA.message
         ) from None
     except biometria.BiometriaIndisponivel:
         raise _biometria_indisponivel() from None
-    return BiometriaSaida(mensagem=Message.BIOMETRIA_ATIVADA.message)
+    return BiometriaSaida(
+        mensagem=Message.BIOMETRIA_ATIVADA.message,
+        id_credencial=id_credencial,
+        telefone=usuario.telefone,
+    )
+
+
+@router.delete("/webauthn/{id_credencial}", status_code=status.HTTP_204_NO_CONTENT)
+def desativar_biometria(
+    id_credencial: str,
+    usuario: Usuario = Depends(usuario_atual),
+    sessao: Session = Depends(obter_sessao),
+) -> None:
+    """#203: desativa a digital de um aparelho. O PIN continua valendo."""
+    if not biometria.desativar(sessao, usuario, id_credencial):
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, Message.BIOMETRIA_NAO_ENCONTRADA.message
+        )
 
 
 @router.post("/webauthn/login/opcoes", response_model=dict[str, Any])

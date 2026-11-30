@@ -615,6 +615,40 @@ export const Inicio: React.FC = () => {
                 Gerenciar acompanhante
               </button>
             </section>
+
+            {/* Minha conta: ativar ou desativar a digital neste aparelho (#203) */}
+            <section
+              className={styles.card}
+              aria-labelledby="titulo-minha-conta-inicio"
+            >
+              <div className={styles.tituloCard}>
+                <h2
+                  id="titulo-minha-conta-inicio"
+                  style={{ fontSize: 20, margin: 0 }}
+                >
+                  Minha conta
+                </h2>
+              </div>
+              <p
+                style={{
+                  color: 'var(--ardosia)',
+                  fontSize: 16,
+                  lineHeight: 1.5,
+                  margin: '8px 0 14px',
+                }}
+              >
+                Ative ou desative a entrada com digital ou rosto neste aparelho.
+                O PIN continua funcionando sempre.
+              </p>
+              <button
+                type="button"
+                className={styles.linkVerTodas}
+                onClick={() => navegar('/minha-conta')}
+                style={{ width: '100%', justifyContent: 'center' }}
+              >
+                Abrir minha conta
+              </button>
+            </section>
           </div>
         </div>
       </main>

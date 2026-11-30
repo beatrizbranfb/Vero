@@ -4,7 +4,8 @@
  * Quem confere a digital é o próprio celular: o Vero nunca recebe a digital nem o
  * rosto, só a chave pública do aparelho (RNF05). O PIN continua valendo sempre.
  *
- * Rotas da API: /api/v1/auth/webauthn/registro/opcoes, /registro, /login/opcoes e /login.
+ * Rotas da API: /api/v1/auth/webauthn/registro/opcoes, /registro, /login/opcoes,
+ * /login e DELETE /api/v1/auth/webauthn/{id} (desativar, #203).
  */
 
 import {
@@ -21,6 +22,8 @@ import { ErroApi, requisicao, salvarToken } from './api';
 const CHAVE_ATIVA = 'vero_biometria_ativa';
 /** Celular de quem ativou a digital neste aparelho (a API entra pelo celular). */
 const CHAVE_TELEFONE = 'vero_biometria_telefone';
+/** Id da chave criada neste aparelho, para desativar só ela depois (#203). */
+const CHAVE_CREDENCIAL = 'vero_biometria_credencial';
 /** Já perguntamos a este celular, neste aparelho, se quer usar a digital. */
 const PREFIXO_PERGUNTADA = 'vero_biometria_perguntada';
 
@@ -44,6 +47,22 @@ const gravarLocal = (chave: string, valor: string): void => {
   } catch {
     // Navegador sem armazenamento: só deixa de lembrar
   }
+};
+
+const apagarLocal = (chave: string): void => {
+  try {
+    localStorage.removeItem(chave);
+  } catch {
+    // Navegador sem armazenamento: não há o que apagar
+  }
+};
+
+/** A API guarda o celular com o 55 do Brasil; a tela usa só DDD e número. */
+const celularSemPais = (telefone: string): string => {
+  const digitos = extrairDigitos(telefone);
+  return digitos.length > 11 && digitos.startsWith('55')
+    ? digitos.slice(2)
+    : digitos;
 };
 
 /** O aparelho tem leitor de digital ou de rosto que o navegador consegue usar. */
@@ -72,20 +91,53 @@ export const jaPerguntouBiometria = (telefone: string): boolean =>
 export const marcarBiometriaPerguntada = (telefone: string): void =>
   gravarLocal(chavePerguntada(telefone), 'true');
 
-export const ativarBiometria = async (telefone: string): Promise<string> => {
+/**
+ * Cria a chave no aparelho (pede a digital) e guarda a chave pública no Vero.
+ * Sem o celular (ativando pela tela Minha conta), usa o que a API devolve.
+ */
+export const ativarBiometria = async (telefone?: string): Promise<string> => {
   const opcoes = await requisicao<Parameters<typeof startRegistration>[0]>(
     '/api/v1/auth/webauthn/registro/opcoes',
     { method: 'POST' }
   );
   const credencial = await startRegistration(opcoes);
-  const { mensagem } = await requisicao<{ mensagem: string }>(
-    '/api/v1/auth/webauthn/registro',
-    { method: 'POST', body: JSON.stringify({ credencial }) }
-  );
+  const resposta = await requisicao<{
+    mensagem: string;
+    id_credencial?: string | null;
+    telefone?: string | null;
+  }>('/api/v1/auth/webauthn/registro', {
+    method: 'POST',
+    body: JSON.stringify({ credencial }),
+  });
 
   gravarLocal(CHAVE_ATIVA, 'true');
-  gravarLocal(CHAVE_TELEFONE, extrairDigitos(telefone));
-  return mensagem;
+  gravarLocal(CHAVE_CREDENCIAL, resposta.id_credencial || credencial.id);
+  const celular = telefone || resposta.telefone;
+  if (celular) gravarLocal(CHAVE_TELEFONE, celularSemPais(celular));
+  return resposta.mensagem;
+};
+
+/**
+ * Desativa a digital neste aparelho (#203): apaga a chave deste aparelho no Vero e
+ * o botão some da tela de Entrar. O PIN continua valendo.
+ */
+export const desativarBiometria = async (): Promise<string> => {
+  const idCredencial = lerLocal(CHAVE_CREDENCIAL);
+  if (idCredencial) {
+    try {
+      await requisicao<void>(
+        `/api/v1/auth/webauthn/${encodeURIComponent(idCredencial)}`,
+        { method: 'DELETE' }
+      );
+    } catch (erro) {
+      // 404: a chave já não estava no Vero; segue desativando aqui
+      if (!(erro instanceof ErroApi && erro.status === 404)) throw erro;
+    }
+  }
+  apagarLocal(CHAVE_ATIVA);
+  apagarLocal(CHAVE_CREDENCIAL);
+  apagarLocal(CHAVE_TELEFONE);
+  return 'A digital foi desativada neste aparelho. Para entrar, use o seu PIN.';
 };
 
 export const entrarComBiometria = async (

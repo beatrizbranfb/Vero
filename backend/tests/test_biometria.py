@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.modulos.identidade import biometria
+from app.modulos.identidade.mensagens import Message
 from app.modulos.identidade.modelos import Acompanhante, Usuario
 from app.modulos.identidade.seguranca import criar_token, gerar_hash, hash_telefone
 from app.nucleo.config import settings
@@ -442,3 +443,92 @@ def test_valkey_fora_do_ar_retorna_503(
     resposta = cliente.post(f"{BASE}/registro/opcoes", headers=_cabecalho(maria))
 
     assert resposta.status_code == 503
+
+
+# Ativar e desativar depois (#203)
+
+
+def _registrar(
+    cliente: TestClient, usuario: Usuario, autenticador: Autenticador
+) -> dict[str, Any]:
+    opcoes = cliente.post(f"{BASE}/registro/opcoes", headers=_cabecalho(usuario))
+    resposta = cliente.post(
+        f"{BASE}/registro",
+        json={"credencial": autenticador.registrar(opcoes.json())},
+        headers=_cabecalho(usuario),
+    )
+    assert resposta.status_code == 200
+    return resposta.json()
+
+
+def test_ativar_devolve_o_id_da_chave_e_o_celular(cliente: TestClient, sessao: Session):
+    maria = _pessoa(sessao, "Maria")
+    autenticador = Autenticador()
+
+    corpo = _registrar(cliente, maria, autenticador)
+
+    assert corpo["mensagem"] == Message.BIOMETRIA_ATIVADA.message
+    assert corpo["id_credencial"] == _b64url(autenticador.id)
+    assert corpo["telefone"] == maria.telefone
+
+
+def test_desativar_apaga_a_chave_e_a_digital_para_de_entrar(
+    cliente: TestClient, sessao: Session
+):
+    maria = _pessoa(sessao, "Maria")
+    autenticador = Autenticador()
+    id_credencial = _registrar(cliente, maria, autenticador)["id_credencial"]
+
+    resposta = cliente.delete(f"{BASE}/{id_credencial}", headers=_cabecalho(maria))
+
+    assert resposta.status_code == 204
+    sessao.refresh(maria)
+    assert maria.credencial_webauthn is None
+    # Sem chave, o login com digital não começa
+    opcoes = cliente.post(
+        f"{BASE}/login/opcoes", json={"usuario_telefone": maria.telefone}
+    )
+    assert opcoes.status_code == 400
+    # O PIN continua valendo
+    pin = cliente.post(
+        "/api/v1/auth/login",
+        json={"telefone": maria.telefone, "pin": "123456"},
+    )
+    assert pin.status_code == 200
+
+
+def test_desativar_um_aparelho_mantem_os_outros(cliente: TestClient, sessao: Session):
+    maria = _pessoa(sessao, "Maria")
+    celular, tablet = Autenticador(), Autenticador()
+    id_celular = _registrar(cliente, maria, celular)["id_credencial"]
+    _registrar(cliente, maria, tablet)
+
+    cliente.delete(f"{BASE}/{id_celular}", headers=_cabecalho(maria))
+
+    opcoes = _opcoes_login(cliente, maria)
+    assert [c["id"] for c in opcoes["allowCredentials"]] == [_b64url(tablet.id)]
+    assert _entrar(cliente, maria, tablet.assinar(opcoes)).status_code == 200
+
+
+def test_desativar_de_novo_ou_chave_de_outra_pessoa_retorna_404(
+    cliente: TestClient, sessao: Session
+):
+    maria = _pessoa(sessao, "Maria")
+    jose = _pessoa(sessao, "José")
+    id_credencial = _registrar(cliente, maria, Autenticador())["id_credencial"]
+
+    de_outra_pessoa = cliente.delete(
+        f"{BASE}/{id_credencial}", headers=_cabecalho(jose)
+    )
+    assert de_outra_pessoa.status_code == 404
+    assert de_outra_pessoa.json()["detail"] == Message.BIOMETRIA_NAO_ENCONTRADA.message
+    # A chave da Maria continua lá
+    assert _opcoes_login(cliente, maria)["allowCredentials"]
+
+    cliente.delete(f"{BASE}/{id_credencial}", headers=_cabecalho(maria))
+    de_novo = cliente.delete(f"{BASE}/{id_credencial}", headers=_cabecalho(maria))
+    assert de_novo.status_code == 404
+
+
+def test_desativar_exige_login(cliente: TestClient):
+    assert cliente.delete(f"{BASE}/qualquer-id").status_code == 401

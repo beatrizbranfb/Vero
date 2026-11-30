@@ -78,7 +78,8 @@ def opcoes_registro(usuario: Usuario) -> dict[str, Any]:
     return json.loads(options_to_json(opcoes))
 
 
-def registrar(sessao: Session, usuario: Usuario, credencial: dict[str, Any]) -> None:
+def registrar(sessao: Session, usuario: Usuario, credencial: dict[str, Any]) -> str:
+    """Guarda a chave pública do aparelho e devolve o id da credencial."""
     desafio = _consumir_desafio("registro", usuario.id)
     try:
         verificada = verify_registration_response(
@@ -91,13 +92,29 @@ def registrar(sessao: Session, usuario: Usuario, credencial: dict[str, Any]) -> 
     except RESPOSTA_INVALIDA:
         raise BiometriaRecusada from None
 
+    id_credencial = bytes_to_base64url(verificada.credential_id)
     credenciais = _credenciais(usuario)
-    credenciais[bytes_to_base64url(verificada.credential_id)] = {
+    credenciais[id_credencial] = {
         "public_key": bytes_to_base64url(verificada.credential_public_key),
         "sign_count": verificada.sign_count,
     }
     usuario.credencial_webauthn = json.dumps(credenciais)
     sessao.commit()
+    return id_credencial
+
+
+def desativar(sessao: Session, usuario: Usuario, id_credencial: str) -> bool:
+    """#203: apaga a chave de um aparelho. False se ela não for desta conta.
+
+    As chaves dos outros aparelhos continuam valendo, e o PIN também.
+    """
+    credenciais = _credenciais(usuario)
+    if id_credencial not in credenciais:
+        return False
+    del credenciais[id_credencial]
+    usuario.credencial_webauthn = json.dumps(credenciais) if credenciais else None
+    sessao.commit()
+    return True
 
 
 def opcoes_login(sessao: Session, telefone: str) -> dict[str, Any]:
