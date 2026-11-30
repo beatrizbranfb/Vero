@@ -3,16 +3,28 @@ import logging
 import re
 import unicodedata
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from enum import StrEnum
 
 import valkey
 
 from app.modulos.assistente.extrator import TipoTransacao
+from app.modulos.transacoes.esquemas import OrigemTransacao
 from app.nucleo.config import settings
 
 logger = logging.getLogger(__name__)
 
 TEMPO_EXPIRACAO_SEGUNDOS = 15 * 60
+
+
+class CampoFaltando(StrEnum):
+    """Dado que o assistente não conseguiu extrair e pediu à pessoa (RF16)."""
+
+    VALOR = "valor"
+    TIPO = "tipo"
+    VENCIMENTO = "vencimento"
+    CATEGORIA = "categoria"
+
 
 EMOJIS_SIM = {"👍", "✅"}
 EMOJIS_NAO = {"👎", "❌"}
@@ -31,15 +43,23 @@ def normalizar_resposta(texto: str) -> str:
 @dataclass
 class RegistroPendente:
     tipo: TipoTransacao
-    valor: int
+    # Em centavos. Vazio enquanto o assistente espera a pessoa dizer o valor (RF16)
+    valor: int | None
     categoria: str
     descricao: str
     criado: datetime
+    origem: OrigemTransacao = OrigemTransacao.WHATSAPP_TEXTO
+    # Preenchido quando o lançamento está incompleto: o assistente pediu este dado
+    # e a próxima mensagem completa o lançamento, em vez de começar outro (RF16)
+    faltando: CampoFaltando | None = None
+    # Preenchido quando tipo == CONTA_PAGAR (RF27)
+    vencimento: date | None = None
 
 
 class GerenciadorSessao:
     def __init__(self):
         self._sessoes_memoria: dict[str, RegistroPendente] = {}
+        self._pagamentos_memoria: dict[str, tuple[list[str], datetime]] = {}
         try:
             self._valkey = valkey.Valkey.from_url(
                 settings.VALKEY_URL, decode_responses=True
@@ -51,13 +71,80 @@ class GerenciadorSessao:
     def _chave(self, telefone: str) -> str:
         return f"vero:sessao_assistente:{telefone}"
 
+    def _chave_pagamento(self, telefone: str) -> str:
+        return f"vero:pagamento_pendente:{telefone}"
+
+    def salvar_pagamento_pendente(self, telefone: str, contas_ids: list[str]) -> None:
+        criado = datetime.now(UTC)
+        if self._valkey:
+            try:
+                self._valkey.setex(
+                    self._chave_pagamento(telefone),
+                    TEMPO_EXPIRACAO_SEGUNDOS,
+                    json.dumps({"contas": contas_ids, "criado": criado.isoformat()}),
+                )
+                return
+            except valkey.ValkeyError as erro:
+                logger.warning(
+                    "Falha ao salvar escolha de conta no Valkey (%s). Usando memória.",
+                    type(erro).__name__,
+                )
+        self._pagamentos_memoria[telefone] = (contas_ids, criado)
+
+    def obter_pagamento_pendente(self, telefone: str) -> tuple[list[str] | None, bool]:
+        agora = datetime.now(UTC)
+        if self._valkey:
+            try:
+                conteudo = self._valkey.get(self._chave_pagamento(telefone))
+                if conteudo:
+                    dados = json.loads(conteudo)
+                    criado = datetime.fromisoformat(dados["criado"])
+                    if agora - criado > timedelta(seconds=TEMPO_EXPIRACAO_SEGUNDOS):
+                        self.limpar_pagamento_pendente(telefone)
+                        return None, True
+                    return [str(conta_id) for conta_id in dados["contas"]], False
+            except (
+                valkey.ValkeyError,
+                json.JSONDecodeError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as erro:
+                logger.warning(
+                    "Falha ao obter escolha de conta no Valkey (%s).",
+                    type(erro).__name__,
+                )
+
+        pendencia = self._pagamentos_memoria.get(telefone)
+        if pendencia is None:
+            return None, False
+        contas_ids, criado = pendencia
+        if agora - criado > timedelta(seconds=TEMPO_EXPIRACAO_SEGUNDOS):
+            self._pagamentos_memoria.pop(telefone, None)
+            return None, True
+        return contas_ids, False
+
+    def limpar_pagamento_pendente(self, telefone: str) -> None:
+        if self._valkey:
+            try:
+                self._valkey.delete(self._chave_pagamento(telefone))
+            except valkey.ValkeyError as erro:
+                logger.warning(
+                    "Falha ao limpar escolha de conta no Valkey (%s).",
+                    type(erro).__name__,
+                )
+        self._pagamentos_memoria.pop(telefone, None)
+
     def salvar_pendencia(
         self,
         telefone: str,
         tipo: TipoTransacao,
-        valor: int,
+        valor: int | None,
         categoria: str,
         descricao: str,
+        origem: OrigemTransacao = OrigemTransacao.WHATSAPP_TEXTO,
+        faltando: CampoFaltando | None = None,
+        vencimento: date | None = None,
     ) -> None:
         agora = datetime.now(UTC)
         pendencia = RegistroPendente(
@@ -66,6 +153,9 @@ class GerenciadorSessao:
             categoria=categoria,
             descricao=descricao,
             criado=agora,
+            faltando=faltando,
+            origem=origem,
+            vencimento=vencimento,
         )
 
         if self._valkey:
@@ -73,6 +163,15 @@ class GerenciadorSessao:
                 dados = asdict(pendencia)
                 dados["tipo"] = dados["tipo"].value
                 dados["criado"] = dados["criado"].isoformat()
+                dados["origem"] = dados["origem"].value
+                dados["faltando"] = (
+                    dados["faltando"].value if dados["faltando"] is not None else None
+                )
+                dados["vencimento"] = (
+                    dados["vencimento"].isoformat()
+                    if dados["vencimento"] is not None
+                    else None
+                )
                 self._valkey.setex(
                     self._chave(telefone),
                     24 * 3600,
@@ -100,13 +199,25 @@ class GerenciadorSessao:
                         self.limpar_pendencia(telefone)
                         return None, True
 
+                    valor = dados.get("valor")
+                    faltando = dados.get("faltando")
+                    vencimento = dados.get("vencimento")
                     return (
                         RegistroPendente(
                             tipo=TipoTransacao(dados["tipo"]),
-                            valor=int(dados["valor"]),
+                            valor=int(valor) if valor is not None else None,
                             categoria=dados["categoria"],
                             descricao=dados["descricao"],
-                            criado=datetime.fromisoformat(dados["criado"]),
+                            criado=criado,
+                            faltando=CampoFaltando(faltando) if faltando else None,
+                            origem=OrigemTransacao(
+                                dados.get(
+                                    "origem", OrigemTransacao.WHATSAPP_TEXTO.value
+                                )
+                            ),
+                            vencimento=(
+                                date.fromisoformat(vencimento) if vencimento else None
+                            ),
                         ),
                         False,
                     )

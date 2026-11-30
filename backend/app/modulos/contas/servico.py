@@ -4,15 +4,21 @@ import uuid
 from collections.abc import Collection
 from datetime import UTC, date, datetime
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.modulos.contas.esquemas import ContaAutomaticaVencida, ContaCadastroEntrada
-from app.modulos.contas.modelos import Conta
+from app.modulos.contas.esquemas import (
+    ContaAutomaticaVencida,
+    ContaAVencer,
+    ContaCadastroEntrada,
+    ContaSaida,
+)
+from app.modulos.contas.modelos import Categoria, Conta
 from app.modulos.contas.parcelas import datas_das_parcelas, dividir_valor
 from app.modulos.contas.recorrencia import gerar_proxima_recorrencia
 from app.modulos.contas.saldo import ESTRATEGIA_SALDO
+from app.nucleo import eventos
 
 
 class CategoriaInexistente(Exception):
@@ -82,6 +88,33 @@ def _parcelas_da_compra(
     ]
 
 
+class ContaJaLancada(Exception):
+    """A conta já gerou uma transação (gasto fixo ou parcela lançada)."""
+
+
+def excluir(sessao: Session, usuario_id: uuid.UUID, conta_id: uuid.UUID) -> None:
+    """Apaga a conta (#133). Só a do próprio usuário. Os meses seguintes e as outras
+    parcelas que apontam para ela ficam de pé, sem o vínculo. Conta que já virou
+    gasto no extrato não é apagada: a pessoa apaga o gasto antes."""
+    conta = sessao.scalar(
+        select(Conta).where(Conta.id == conta_id, Conta.usuario_id == usuario_id)
+    )
+    if conta is None:
+        raise ContaNaoEncontrada
+    sessao.execute(
+        update(Conta)
+        .where(Conta.id_conta_origem == conta.id)
+        .values(id_conta_origem=None)
+    )
+    sessao.delete(conta)
+    try:
+        sessao.commit()
+    except IntegrityError:
+        # FK da tblTransacao.idConta: o lançamento automático já existe
+        sessao.rollback()
+        raise ContaJaLancada from None
+
+
 def listar(sessao: Session, usuario_id: uuid.UUID) -> list[Conta]:
     """Contas do usuário, do vencimento mais próximo para o mais distante."""
     comando = (
@@ -120,6 +153,11 @@ def definir_pagamento(
 
     sessao.commit()
     sessao.refresh(conta)
+    eventos.publicar(
+        usuario_id,
+        eventos.TipoEvento.CONTA_ATUALIZADA,
+        ContaSaida.model_validate(conta).model_dump(mode="json"),
+    )
     return conta
 
 
@@ -164,3 +202,60 @@ def pagar_conta_automatica(sessao: Session, conta_id: uuid.UUID) -> None:
     if conta is None:
         raise ContaNaoEncontrada
     registrar_pagamento(sessao, conta)
+
+
+def contas_em_aberto_entre(
+    sessao: Session, inicio: date, fim: date
+) -> list[ContaAVencer]:
+    """RF28 e RF29: contas não pagas que vencem entre as datas (inclusive), da que vence
+    primeiro para a última."""
+    comando = (
+        select(Conta)
+        .where(
+            Conta.pagamento_em.is_(None),
+            Conta.vencimento_em >= inicio,
+            Conta.vencimento_em <= fim,
+        )
+        .order_by(Conta.vencimento_em, Conta.criado_em)
+    )
+    return [ContaAVencer.model_validate(conta) for conta in sessao.scalars(comando)]
+
+
+def contas_por_ids(
+    sessao: Session, usuario_id: uuid.UUID, contas_ids: list[uuid.UUID]
+) -> list[Conta]:
+    """Busca contas da seleção pendente, sempre limitadas ao próprio usuário."""
+    if not contas_ids:
+        return []
+    comando = (
+        select(Conta)
+        .where(Conta.usuario_id == usuario_id, Conta.id.in_(contas_ids))
+        .order_by(Conta.vencimento_em, Conta.criado_em)
+    )
+    return list(sessao.scalars(comando))
+
+
+def id_da_categoria(sessao: Session, nome: str) -> int | None:
+    """Id da categoria com esse nome na tblCategoria, ou None se não existir."""
+    return sessao.scalar(select(Categoria.id).where(Categoria.nome == nome))
+
+
+def contas_do_periodo(
+    sessao: Session, usuario_id: uuid.UUID, inicio: date, fim: date
+) -> list[Conta]:
+    """RF38: contas do usuário que vencem entre as datas (inclusive), pagas ou não."""
+    comando = (
+        select(Conta)
+        .where(
+            Conta.usuario_id == usuario_id,
+            Conta.vencimento_em >= inicio,
+            Conta.vencimento_em <= fim,
+        )
+        .order_by(Conta.vencimento_em, Conta.criado_em)
+    )
+    return list(sessao.scalars(comando))
+
+
+def nomes_das_categorias(sessao: Session) -> dict[int, str]:
+    """Nome de cada categoria pelo id, para mostrar ao lado dos registros."""
+    return {c.id: c.nome for c in sessao.scalars(select(Categoria))}

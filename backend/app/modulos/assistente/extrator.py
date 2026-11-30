@@ -1,14 +1,19 @@
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from enum import StrEnum
+from zoneinfo import ZoneInfo
 
 from rapidfuzz import fuzz, process
+
+FUSO_BRASILIA = ZoneInfo("America/Sao_Paulo")
 
 
 class TipoTransacao(StrEnum):
     GASTO = "GASTO"
     RECEITA = "RECEITA"
+    CONTA_PAGAR = "CONTA_PAGAR"
     DESCONHECIDO = "DESCONHECIDO"
 
 
@@ -95,7 +100,17 @@ VERBOS_RECEITA = [
     "ganhou",
     "entrou",
     "deposito",
+    "vendi",
+    "vendeu",
 ]
+
+# Alguém deu ou pagou para a pessoa: é entrada, mesmo com "deu" ou "pagou" (#136)
+PADRAO_RECEBIDO_DE_ALGUEM = re.compile(
+    r"\bme\s+(?:deu|deram|pagou|pagaram|mandou|mandaram|passou|passaram|"
+    r"transferiu|transferiram|devolveu|devolveram|emprestou|emprestaram)\b"
+)
+
+CATEGORIAS_RECEITA = {"Aposentadoria", "Salário", "Renda Extra"}
 VERBOS_GASTO = [
     "gastei",
     "gastou",
@@ -176,6 +191,26 @@ def normalizar_texto(texto: str) -> str:
     )
 
 
+def eh_pergunta_saldo(texto: str) -> bool:
+    """Reconhece perguntas comuns sobre o saldo disponível do mês.
+
+    Mensagem com valor é lançamento ("gastei 30 com o saldo do cartão"), não pergunta.
+    """
+    valor, _ = extrair_valor(texto)
+    if valor is not None:
+        return False
+    texto_norm = normalizar_texto(texto)
+    return any(
+        re.search(padrao, texto_norm)
+        for padrao in (
+            r"\b(?:saldo|disponivel)\b",
+            r"\bquanto(?:\s+que)?\s+(?:(?:eu|ainda)\s+)?tenho\b",
+            r"\bquanto\s+(?:sobrou|resta)\b",
+            r"\b(?:tenho|tem)\s+dinheiro\b",
+        )
+    )
+
+
 def contem_palavra(texto_norm: str, palavras: list[str]) -> bool:
     padrao = r"\b(?:" + "|".join(re.escape(p) for p in palavras) + r")\b"
     return bool(re.search(padrao, texto_norm))
@@ -252,7 +287,15 @@ def extrair_valor(texto: str) -> tuple[int | None, bool]:
     candidatos: list[tuple[int, int]] = []  # (valor, peso_prioridade)
     for m in matches:
         num_str = m.group(1)
-        if len(num_str) == 4 and num_str.startswith("20") and "r$" not in m.group(0):
+        # Parece um ano ("em 2025") só se forem 4 algarismos sem nada de dinheiro
+        # perto e houver outro número na frase: "20,5" e "gastei 2000" são valores
+        if (
+            re.fullmatch(r"20\d{2}", num_str)
+            and len(matches) > 1
+            and not re.search(
+                r"r\$|reais|real|conto", texto_limpo[m.start() : m.end() + 10]
+            )
+        ):
             continue
         v = string_para_centavos(num_str)
         if v is not None and v > 0:
@@ -269,7 +312,8 @@ def extrair_valor(texto: str) -> tuple[int | None, bool]:
             candidatos.append((v, peso))
 
     if not candidatos:
-        return None, False
+        # "trinta reais", "cento e vinte" (#135)
+        return valor_por_extenso(texto_lower), False
 
     if len(candidatos) > 1:
         if re.search(r"\b\d+.*?\be\s+\d+", texto_limpo):
@@ -283,9 +327,16 @@ def extrair_valor(texto: str) -> tuple[int | None, bool]:
 def identificar_categoria(texto_normalizado: str, tipo: TipoTransacao) -> str:
     todas_palavras = texto_normalizado.split()
     melhor_score = 0.0
-    melhor_categoria = "Outros" if tipo == TipoTransacao.GASTO else "Outras Receitas"
+    eh_saida = tipo in (TipoTransacao.GASTO, TipoTransacao.CONTA_PAGAR)
+    melhor_categoria = "Outros" if eh_saida else "Outras Receitas"
 
     for categoria, sinonimos in CATEGORIAS.items():
+        # Gasto não cai em categoria de entrada, e vice-versa (#136)
+        de_receita = categoria in CATEGORIAS_RECEITA
+        if eh_saida and de_receita:
+            continue
+        if tipo == TipoTransacao.RECEITA and not de_receita:
+            continue
         for palavra in todas_palavras:
             if len(palavra) < 3:
                 continue
@@ -324,6 +375,9 @@ def processar_texto_mensagem(texto: str) -> IntencaoMensagem:
     bool_receita = contem_palavra(texto_norm, VERBOS_RECEITA)
     bool_gasto = contem_palavra(texto_norm, VERBOS_GASTO)
 
+    if PADRAO_RECEBIDO_DE_ALGUEM.search(texto_norm):
+        bool_receita, bool_gasto = True, False
+
     if "pagamento" in texto_norm and bool_receita:
         bool_gasto = False
 
@@ -349,6 +403,10 @@ def processar_texto_mensagem(texto: str) -> IntencaoMensagem:
 
     categoria = identificar_categoria(texto_norm, tipo)
     sucesso = (valor is not None) and (tipo != TipoTransacao.DESCONHECIDO)
+    # Sabemos o que foi, mas não quanto: o assistente pede só o valor (RF16)
+    motivo = (
+        "sem_valor" if valor is None and tipo != TipoTransacao.DESCONHECIDO else None
+    )
 
     return IntencaoMensagem(
         tipo=tipo,
@@ -356,4 +414,206 @@ def processar_texto_mensagem(texto: str) -> IntencaoMensagem:
         categoria=categoria,
         descricao=texto.strip(),
         sucesso=sucesso,
+        motivo_recusa=motivo,
     )
+
+
+RESPOSTAS_GASTO = [
+    "gasto",
+    "gastei",
+    "saida",
+    "despesa",
+    "paguei",
+    "compra",
+    "comprei",
+    "comprovante",
+    "ja paguei",
+    "paga",
+]
+RESPOSTAS_RECEITA = ["entrada", "recebi", "receita", "ganhei", "rendimento", "caiu"]
+RESPOSTAS_CONTA_PAGAR = [
+    "conta a pagar",
+    "a pagar",
+    "para pagar",
+    "pra pagar",
+    "boleto",
+    "fatura",
+    "agendar",
+    "pendencia",
+    "conta",
+]
+
+
+def identificar_tipo_resposta(texto: str) -> TipoTransacao:
+    """Lê a resposta a "foi um gasto, uma entrada ou uma conta a pagar?" (RF16, RF27)."""
+    texto_norm = normalizar_texto(texto)
+    gasto = contem_palavra(texto_norm, RESPOSTAS_GASTO)
+    receita = contem_palavra(texto_norm, RESPOSTAS_RECEITA)
+    conta_pagar = contem_palavra(texto_norm, RESPOSTAS_CONTA_PAGAR)
+    if gasto and not receita and not conta_pagar:
+        return TipoTransacao.GASTO
+    if receita and not gasto and not conta_pagar:
+        return TipoTransacao.RECEITA
+    if conta_pagar and not receita and not gasto:
+        return TipoTransacao.CONTA_PAGAR
+    if conta_pagar and gasto and not receita:
+        if any(p in texto_norm for p in ("paguei", "gastei", "comprovante", "ja paga")):
+            return TipoTransacao.GASTO
+    return TipoTransacao.DESCONHECIDO
+
+
+def extrair_vencimento(
+    texto: str,
+    referencia: date | None = None,
+    aceitar_dia_isolado: bool = False,
+) -> date | None:
+    """Extrai a data de vencimento de uma conta (RF27 / RF16).
+
+    Aceita 'hoje', 'amanhã', 'DD/MM/AAAA', 'DD/MM/AA', 'DD/MM' e 'dia DD' (ou só o
+    número do dia quando `aceitar_dia_isolado=True`).
+    """
+    hoje = referencia or datetime.now(FUSO_BRASILIA).date()
+    texto_norm = normalizar_texto(texto.strip())
+    if not texto_norm:
+        return None
+
+    if re.search(r"\bhoje\b", texto_norm):
+        return hoje
+    if re.search(r"\bamanha\b", texto_norm):
+        return hoje + timedelta(days=1)
+
+    completa = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b", texto_norm)
+    if completa:
+        dia, mes, ano = (int(g) for g in completa.groups())
+        if ano < 100:
+            ano += 2000
+        try:
+            return date(ano, mes, dia)
+        except ValueError:
+            return None
+
+    dia_mes = re.search(r"\b(\d{1,2})[/-](\d{1,2})\b", texto_norm)
+    if dia_mes:
+        dia, mes = (int(g) for g in dia_mes.groups())
+        minimo = (
+            date(hoje.year - 1, 12, 1)
+            if hoje.month == 1
+            else date(hoje.year, hoje.month - 1, 1)
+        )
+        try:
+            candidato = date(hoje.year, mes, dia)
+        except ValueError:
+            return None
+        if candidato < minimo:
+            try:
+                return date(hoje.year + 1, mes, dia)
+            except ValueError:
+                return None
+        return candidato
+
+    padrao_dia = r"\bdia\s+(\d{1,2})\b"
+    match_dia = re.search(padrao_dia, texto_norm)
+    if not match_dia and aceitar_dia_isolado:
+        match_dia = re.fullmatch(r"\s*(\d{1,2})\s*", texto_norm)
+    if match_dia:
+        dia = int(match_dia.group(1))
+        ano, mes = hoje.year, hoje.month
+        if dia < hoje.day:
+            if mes == 12:
+                mes, ano = 1, ano + 1
+            else:
+                mes += 1
+        try:
+            return date(ano, mes, dia)
+        except ValueError:
+            return None
+
+    return None
+
+
+# Valor por extenso (#135): muita gente escreve "trinta" em vez de "30"
+
+UNIDADES = {
+    "zero": 0,
+    "um": 1,
+    "uma": 1,
+    "dois": 2,
+    "duas": 2,
+    "tres": 3,
+    "quatro": 4,
+    "cinco": 5,
+    "seis": 6,
+    "sete": 7,
+    "oito": 8,
+    "nove": 9,
+    "dez": 10,
+    "onze": 11,
+    "doze": 12,
+    "treze": 13,
+    "catorze": 14,
+    "quatorze": 14,
+    "quinze": 15,
+    "dezesseis": 16,
+    "dezessete": 17,
+    "dezoito": 18,
+    "dezenove": 19,
+}
+DEZENAS = {
+    "vinte": 20,
+    "trinta": 30,
+    "quarenta": 40,
+    "cinquenta": 50,
+    "sessenta": 60,
+    "setenta": 70,
+    "oitenta": 80,
+    "noventa": 90,
+}
+CENTENAS = {
+    "cem": 100,
+    "cento": 100,
+    "duzentos": 200,
+    "duzentas": 200,
+    "trezentos": 300,
+    "quatrocentos": 400,
+    "quinhentos": 500,
+    "seiscentos": 600,
+    "setecentos": 700,
+    "oitocentos": 800,
+    "novecentos": 900,
+}
+PALAVRAS_DINHEIRO = {"reais", "real", "conto", "contos", "pila", "pilas"}
+# Sozinhas, são artigo ou quantidade ("comprei um remédio", "dois pães"), não valor
+AMBIGUAS = {"um", "uma", "dois", "duas"}
+
+
+def valor_por_extenso(texto: str) -> int | None:
+    """Lê o primeiro valor escrito por extenso, em centavos: "trinta" -> 3000,
+    "cento e vinte reais" -> 12000, "mil e quinhentos" -> 150000."""
+    palavras = re.findall(r"[a-z]+", normalizar_texto(texto))
+    i = 0
+    while i < len(palavras):
+        if palavras[i] not in UNIDADES | DEZENAS | CENTENAS and palavras[i] != "mil":
+            i += 1
+            continue
+        total, grupo, usadas, j = 0, 0, [], i
+        while j < len(palavras):
+            p = palavras[j]
+            if p in UNIDADES or p in DEZENAS or p in CENTENAS:
+                grupo += (UNIDADES | DEZENAS | CENTENAS)[p]
+            elif p == "mil":
+                total += (grupo or 1) * 1000
+                grupo = 0
+            elif p == "e" and usadas:
+                j += 1
+                continue
+            else:
+                break
+            usadas.append(p)
+            j += 1
+        valor = total + grupo
+        seguinte = palavras[j] if j < len(palavras) else ""
+        sozinha_ambigua = usadas == [usadas[0]] and usadas[0] in AMBIGUAS
+        if valor > 0 and (not sozinha_ambigua or seguinte in PALAVRAS_DINHEIRO):
+            return valor * 100
+        i = j
+    return None

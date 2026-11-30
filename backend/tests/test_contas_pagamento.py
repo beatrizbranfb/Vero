@@ -1,16 +1,20 @@
 """Testes de marcar e desfazer o pagamento de contas (RF30)."""
 
 import uuid
-from datetime import date, timedelta
+from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from app.modulos.contas import servico as servico_contas
+from app.modulos.contas.esquemas import hoje_brasilia
 from app.modulos.contas.modelos import Conta
 from app.modulos.contas.saldo import ESTRATEGIA_SALDO, SaldoInalterado
 from app.modulos.identidade.modelos import Usuario
 from app.modulos.identidade.seguranca import gerar_hash
+from app.nucleo import eventos
 
 
 def _cadastrar_conta(
@@ -19,7 +23,7 @@ def _cadastrar_conta(
     descricao: str | None = None,
 ) -> dict:
     dados = {
-        "vencimento_em": (date.today() + timedelta(days=dias)).isoformat(),
+        "vencimento_em": (hoje_brasilia() + timedelta(days=dias)).isoformat(),
         "valor": "150.00",
     }
     if descricao is not None:
@@ -72,6 +76,25 @@ def test_marcar_conta_como_paga_retorna_status_e_data(
     assert corpo["vencimento_em"] == conta["vencimento_em"]
     assert corpo["descricao"] == "Conta de luz"
     assert corpo["categoria_id"] is None
+
+
+def test_pagamento_publica_evento_para_atualizar_o_app(
+    cliente_logado: TestClient, usuario: Usuario, monkeypatch
+) -> None:
+    conta = _cadastrar_conta(cliente_logado, descricao="Conta de luz")
+    publicar = Mock()
+    monkeypatch.setattr(servico_contas.eventos, "publicar", publicar)
+
+    resposta = _pagar(cliente_logado, conta["id"])
+
+    assert resposta.status_code == 200
+    publicar.assert_called_once()
+    usuario_publicado, tipo_evento, dados = publicar.call_args.args
+    assert usuario_publicado == usuario.id
+    assert tipo_evento == eventos.TipoEvento.CONTA_ATUALIZADA
+    assert dados["id"] == conta["id"]
+    assert dados["status"] == "paga"
+    assert dados["pagamento_em"] == resposta.json()["pagamento_em"]
 
 
 def test_marcar_paga_duas_vezes_e_idempotente(cliente_logado: TestClient) -> None:
@@ -131,7 +154,7 @@ def test_nao_altera_conta_de_outro_usuario(
     outro = _criar_outro_usuario(sessao)
     conta = Conta(
         usuario_id=outro.id,
-        vencimento_em=date.today() + timedelta(days=5),
+        vencimento_em=hoje_brasilia() + timedelta(days=5),
         valor=Decimal("30.00"),
     )
     sessao.add(conta)

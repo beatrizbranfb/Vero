@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useCallback, useEffect, useState, useMemo } from 'react';
 import styles from './Inicio.module.css';
 import {
   BarraNavegacao,
@@ -20,6 +20,7 @@ import {
 import { useNavegacao } from '../../router';
 import { useTempoReal } from '../../hooks/useTempoReal';
 import { reaisPorExtenso } from '../../utils/valorPorExtenso';
+import { paraIso } from '../../utils/vencimento';
 import { listarContas, ContaSaida } from '../../servicos';
 import {
   useDadosDoMes,
@@ -45,11 +46,6 @@ export const Inicio: React.FC = () => {
   // Confirmação visual depois de apagar um gasto (RF20 / #100)
   const [mensagemSucesso, setMensagemSucesso] = useState<string | null>(null);
 
-  // Transação nova (app, WhatsApp ou lançamento automático): recarrega da API (RF17)
-  useTempoReal(() => {
-    void recarregar();
-  });
-
   const [contas, setContas] = useState<ContaSaida[]>([]);
   const [carregandoContas, setCarregandoContas] = useState(true);
   const [metaDigitada, setMetaDigitada] = useState<string>('');
@@ -60,22 +56,26 @@ export const Inicio: React.FC = () => {
     null
   );
 
-  useEffect(() => {
-    let ativo = true;
-    listarContas()
-      .then((resultado) => {
-        if (ativo) setContas(resultado);
-      })
-      .catch(() => {
-        // Se a API falhar ou não estiver logado, segue com lista vazia
-      })
-      .finally(() => {
-        if (ativo) setCarregandoContas(false);
-      });
-    return () => {
-      ativo = false;
-    };
+  const carregarContas = useCallback(async () => {
+    try {
+      const resultado = await listarContas();
+      setContas(resultado);
+    } catch {
+      // Se a API falhar ou não estiver logado, segue com lista vazia
+    } finally {
+      setCarregandoContas(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void carregarContas();
+  }, [carregarContas]);
+
+  // Atualiza saldo e contas após alteração pelo assistente (RF17)
+  useTempoReal(() => {
+    void recarregar();
+    void carregarContas();
+  });
 
   // Contas ordenadas pelas mais próximas de vencer
   const contasMaisProximas = useMemo(() => {
@@ -92,12 +92,22 @@ export const Inicio: React.FC = () => {
   const gastosAnotados = resumo.gastos;
   const saldoDisponivelCentavos = resumo.saldo;
 
-  const fracao = fracaoDisponivel(saldoDisponivelCentavos, entradasFixas);
+  // Mês sem nenhuma entrada, gasto ou conta (ex.: conta recém-criada): não há o
+  // que comparar, e "você já gastou 100%" assustava quem não gastou nada (#140)
+  const mesSemMovimento =
+    entradasFixas === 0 &&
+    gastosAnotados === 0 &&
+    totalContasDoMesCentavos === 0;
+  const fracao = mesSemMovimento
+    ? 1
+    : fracaoDisponivel(saldoDisponivelCentavos, entradasFixas);
   const percentualGasto = Math.min(
     100,
     Math.max(0, Math.round((1 - fracao) * 100))
   );
   const nivel = nivelDisponivel(fracao);
+  const hojeIso = paraIso(new Date());
+  const amanhaIso = paraIso(new Date(Date.now() + 24 * 60 * 60 * 1000));
 
   // Pontos do gráfico de saldo dia a dia
   const pontos = useMemo(() => {
@@ -244,7 +254,9 @@ export const Inicio: React.FC = () => {
               </div>
 
               <p className={styles.textoStatusSaldo}>
-                {mensagemDisponivel(fracao)}
+                {mesSemMovimento
+                  ? 'Você ainda não anotou nenhuma entrada ou gasto neste mês.'
+                  : mensagemDisponivel(fracao)}
               </p>
 
               {/* Detalhamento didático: De onde sai esse saldo */}
@@ -346,15 +358,17 @@ export const Inicio: React.FC = () => {
                           <div className={styles.iconeConta} aria-hidden="true">
                             {obterIcone(conta.descricao || 'contas')}
                           </div>
-                          <div>
-                            <strong style={{ display: 'block', fontSize: 15 }}>
+                          <div className={styles.textoContaProxima}>
+                            <strong className={styles.nomeContaProxima}>
                               {conta.descricao || 'Conta a pagar'}
                             </strong>
                             <span
                               className={`${styles.badgeUrgencia} ${
                                 conta.status === 'em_atraso'
                                   ? styles.badgeAtraso
-                                  : styles.badgeAVencer
+                                  : conta.vencimento_em === hojeIso
+                                    ? styles.badgeHoje
+                                    : styles.badgeAVencer
                               }`}
                             >
                               {conta.status === 'em_atraso' ? (
@@ -377,18 +391,18 @@ export const Inicio: React.FC = () => {
                                       marginRight: 4,
                                     }}
                                   />
-                                  Vence em {dataFormatada}
+                                  {/* RF28 no app: o dia por escrito, não só a data (#139) */}
+                                  {conta.vencimento_em === hojeIso
+                                    ? 'Vence hoje! Lembre de pagar'
+                                    : conta.vencimento_em === amanhaIso
+                                      ? 'Vence amanhã'
+                                      : `Vence em ${dataFormatada}`}
                                 </>
                               )}
                             </span>
                           </div>
                         </div>
-                        <strong
-                          style={{
-                            fontSize: 17,
-                            color: 'var(--grafite-noturno)',
-                          }}
-                        >
+                        <strong className={styles.valorContaProxima}>
                           {formatarMoeda(Math.round(valorNum * 100))}
                         </strong>
                       </div>
@@ -458,11 +472,14 @@ export const Inicio: React.FC = () => {
                       Meta definida: {formatarMoeda(estado.meta)}
                     </div>
                   )}
-                  {saldoDisponivelCentavos >= estado.meta
-                    ? 'Seu saldo disponível está acima da meta do mês.'
-                    : `Faltam ${formatarMoeda(
-                        estado.meta - saldoDisponivelCentavos
-                      )} para você alcançar sua meta.`}
+                  {/* Sem meta, não há com o que comparar (#140) */}
+                  {estado.meta <= 0
+                    ? 'Você ainda não definiu uma meta.'
+                    : saldoDisponivelCentavos >= estado.meta
+                      ? 'Seu saldo disponível está acima da meta do mês.'
+                      : `Faltam ${formatarMoeda(
+                          estado.meta - saldoDisponivelCentavos
+                        )} para você alcançar sua meta.`}
                 </div>
               </form>
             </section>
@@ -527,20 +544,14 @@ export const Inicio: React.FC = () => {
                           <div className={styles.iconeGasto} aria-hidden="true">
                             {obterIcone(item.categoria)}
                           </div>
-                          <div>
+                          <div className={styles.textoGasto}>
                             <div className={styles.nomeGasto}>
                               {item.categoria}
                             </div>
                             <div className={styles.dataGasto}>{quando}</div>
                           </div>
                         </div>
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 10,
-                          }}
-                        >
+                        <div className={styles.acoesGasto}>
                           <strong
                             className={styles.valorGasto}
                             style={{
@@ -569,6 +580,40 @@ export const Inicio: React.FC = () => {
                   })
                 )}
               </div>
+            </section>
+
+            {/* Acesso ao Perfil de Acompanhante Familiar (RF06 / #175) */}
+            <section
+              className={styles.card}
+              aria-labelledby="titulo-acompanhante-inicio"
+            >
+              <div className={styles.tituloCard}>
+                <h2
+                  id="titulo-acompanhante-inicio"
+                  style={{ fontSize: 20, margin: 0 }}
+                >
+                  Acompanhante familiar
+                </h2>
+              </div>
+              <p
+                style={{
+                  color: 'var(--ardosia)',
+                  fontSize: 16,
+                  lineHeight: 1.5,
+                  margin: '8px 0 14px',
+                }}
+              >
+                Convide um familiar de confiança para ajudar nas suas contas ou
+                acesse a conta de quem convidou você.
+              </p>
+              <button
+                type="button"
+                className={styles.linkVerTodas}
+                onClick={() => navegar('/acompanhante')}
+                style={{ width: '100%', justifyContent: 'center' }}
+              >
+                Gerenciar acompanhante
+              </button>
             </section>
           </div>
         </div>

@@ -16,8 +16,9 @@ from sqlalchemy.orm import Session
 
 from app.modulos.contas import servico as servico_contas
 from app.modulos.contas.esquemas import ContaAutomaticaVencida
-from app.modulos.contas.modelos import Conta
+from app.modulos.contas.modelos import Categoria, Conta
 from app.modulos.transacoes.esquemas import (
+    CanalAviso,
     OrigemTransacao,
     SaldoMesSaida,
     TipoTransacao,
@@ -25,10 +26,12 @@ from app.modulos.transacoes.esquemas import (
     TransacaoRegistroEntrada,
     TransacaoSaida,
 )
-from app.modulos.transacoes.modelos import Transacao
+from app.modulos.transacoes.modelos import Aviso, Transacao
 from app.nucleo import eventos
+from app.nucleo.auditoria import Acao, Auditoria, registrar_acao
 
 FUSO_BRASILIA = ZoneInfo("America/Sao_Paulo")
+ENTIDADE = "transacao"
 
 
 class TransacaoJaRegistrada(Exception):
@@ -43,8 +46,15 @@ class TransacaoNaoEncontrada(Exception):
     """A transação não existe ou é de outro usuário."""
 
 
+class TransacaoDeOutroAutor(Exception):
+    pass
+
+
 def registrar(
-    sessao: Session, usuario_id: uuid.UUID, dados: TransacaoRegistroEntrada
+    sessao: Session,
+    usuario_id: uuid.UUID,
+    dados: TransacaoRegistroEntrada,
+    autor_id: uuid.UUID | None = None,
 ) -> Transacao:
     """Salva a transação e avisa o app do usuário, que atualiza saldo, indicador de
     situação e histórico sem recarregar a página (RF17)."""
@@ -68,6 +78,15 @@ def registrar(
     )
     sessao.add(transacao)
     try:
+        sessao.flush()
+        registrar_acao(
+            sessao,
+            usuario_id,
+            autor_id or usuario_id,
+            ENTIDADE,
+            transacao.id,
+            Acao.CRIOU,
+        )
         sessao.commit()
     except IntegrityError:
         # FKs que vêm de fora: usuário e categoria
@@ -88,11 +107,28 @@ def listar(sessao: Session, usuario_id: uuid.UUID) -> list[Transacao]:
     return list(sessao.scalars(comando))
 
 
+def listar_do_periodo(
+    sessao: Session, usuario_id: uuid.UUID, inicio: date, fim: date
+) -> list[Transacao]:
+    """RF38: o que entrou e saiu entre as datas (inclusive), na ordem dos dias."""
+    comando = (
+        select(Transacao)
+        .where(
+            Transacao.usuario_id == usuario_id,
+            Transacao.data >= inicio,
+            Transacao.data <= fim,
+        )
+        .order_by(Transacao.data, Transacao.criado_em)
+    )
+    return list(sessao.scalars(comando))
+
+
 def editar(
     sessao: Session,
     usuario_id: uuid.UUID,
     transacao_id: uuid.UUID,
     dados: TransacaoEdicaoEntrada,
+    autor_id: uuid.UUID | None = None,
 ) -> Transacao:
     """Muda só os campos enviados. A origem fica a mesma: o lançamento automático
     editado continua marcado como automático."""
@@ -100,6 +136,9 @@ def editar(
     for campo, valor in dados.model_dump(exclude_unset=True).items():
         setattr(transacao, campo, valor)
     transacao.atualizado_em = func.now()
+    registrar_acao(
+        sessao, usuario_id, autor_id or usuario_id, ENTIDADE, transacao.id, Acao.EDITOU
+    )
     try:
         sessao.commit()
     except IntegrityError:
@@ -110,11 +149,40 @@ def editar(
     return transacao
 
 
-def excluir(sessao: Session, usuario_id: uuid.UUID, transacao_id: uuid.UUID) -> None:
+def excluir(
+    sessao: Session,
+    usuario_id: uuid.UUID,
+    transacao_id: uuid.UUID,
+    autor_id: uuid.UUID | None = None,
+) -> None:
     """Apaga a transação. Se ela veio de um gasto fixo, a conta continua paga, então o
     lançamento automático não volta."""
-    sessao.delete(_buscar(sessao, usuario_id, transacao_id))
+    transacao = _buscar(sessao, usuario_id, transacao_id)
+    if (
+        autor_id is not None
+        and autor_id != usuario_id
+        and not _criada_por(sessao, transacao_id, autor_id)
+    ):
+        raise TransacaoDeOutroAutor
+    sessao.delete(transacao)
+    registrar_acao(
+        sessao, usuario_id, autor_id or usuario_id, ENTIDADE, transacao_id, Acao.EXCLUIU
+    )
     sessao.commit()
+
+
+def _criada_por(sessao: Session, transacao_id: uuid.UUID, autor_id: uuid.UUID) -> bool:
+    return (
+        sessao.scalar(
+            select(Auditoria.id).where(
+                Auditoria.entidade == ENTIDADE,
+                Auditoria.registro_id == transacao_id,
+                Auditoria.autor_id == autor_id,
+                Auditoria.acao == Acao.CRIOU,
+            )
+        )
+        is not None
+    )
 
 
 def lancar_gastos_fixos(sessao: Session, hoje: date | None = None) -> int:
@@ -253,3 +321,45 @@ def resumir_mes(sessao: Session, usuario_id: uuid.UUID, mes: str) -> SaldoMesSai
         contas=contas,
         saldo=totais.entradas - totais.gastos - contas,
     )
+
+
+def gastos_do_periodo(
+    sessao: Session, usuario_id: uuid.UUID, inicio: date, fim: date
+) -> tuple[Decimal, list[tuple[str, Decimal]]]:
+    """RF24: total gasto entre as datas (inclusive) e o total por categoria, do maior
+    para o menor. Gastos sem categoria entram no total, mas não na lista."""
+    periodo = (
+        Transacao.usuario_id == usuario_id,
+        Transacao.tipo == TipoTransacao.SAIDA,
+        Transacao.data >= inicio,
+        Transacao.data <= fim,
+    )
+    total = sessao.scalar(
+        select(func.coalesce(func.sum(Transacao.valor), Decimal("0.00"))).where(
+            *periodo
+        )
+    )
+    soma = func.sum(Transacao.valor)
+    por_categoria = sessao.execute(
+        select(Categoria.nome, soma)
+        .join(Categoria, Categoria.id == Transacao.categoria_id)
+        .where(*periodo)
+        .group_by(Categoria.nome)
+        .order_by(soma.desc(), Categoria.nome)
+    ).all()
+    return total, [(nome, valor) for nome, valor in por_categoria]
+
+
+def contas_com_aviso_whatsapp(sessao: Session, usuario_id: uuid.UUID) -> list[Conta]:
+    """Contas abertas do usuário que já tiveram um aviso enviado pelo WhatsApp."""
+    avisadas = select(Aviso.conta_id).where(Aviso.canal == CanalAviso.WHATSAPP)
+    comando = (
+        select(Conta)
+        .where(
+            Conta.usuario_id == usuario_id,
+            Conta.pagamento_em.is_(None),
+            Conta.id.in_(avisadas),
+        )
+        .order_by(Conta.vencimento_em, Conta.criado_em)
+    )
+    return list(sessao.scalars(comando))
