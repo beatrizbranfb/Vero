@@ -19,8 +19,9 @@ import {
 } from '../../components';
 import { useNavegacao } from '../../router';
 import { useTempoReal } from '../../hooks/useTempoReal';
+import { parsearValorMonetario } from '../../utils/nfce';
 import { reaisPorExtenso } from '../../utils/valorPorExtenso';
-import { paraIso } from '../../utils/vencimento';
+import { diaDaContaNoSaldo, paraIso } from '../../utils/vencimento';
 import { listarContas, ContaSaida } from '../../servicos';
 import {
   useDadosDoMes,
@@ -48,6 +49,7 @@ export const Inicio: React.FC = () => {
 
   const [contas, setContas] = useState<ContaSaida[]>([]);
   const [carregandoContas, setCarregandoContas] = useState(true);
+  const [erroContas, setErroContas] = useState(false);
   const [metaDigitada, setMetaDigitada] = useState<string>('');
   const [avisoMeta, setAvisoMeta] = useState<string>(
     'Quanto você deseja guardar no fim do mês.'
@@ -60,8 +62,9 @@ export const Inicio: React.FC = () => {
     try {
       const resultado = await listarContas();
       setContas(resultado);
+      setErroContas(false);
     } catch {
-      // Se a API falhar ou não estiver logado, segue com lista vazia
+      setErroContas(true);
     } finally {
       setCarregandoContas(false);
     }
@@ -71,11 +74,13 @@ export const Inicio: React.FC = () => {
     void carregarContas();
   }, [carregarContas]);
 
-  // Atualiza saldo e contas após alteração pelo assistente (RF17)
-  useTempoReal(() => {
+  const aoReceberEventoTempoReal = useCallback(() => {
     void recarregar();
     void carregarContas();
-  });
+  }, [recarregar, carregarContas]);
+
+  // Atualiza saldo e contas após alteração pelo assistente (RF17 / #197)
+  useTempoReal(aoReceberEventoTempoReal);
 
   // Contas ordenadas pelas mais próximas de vencer
   const contasMaisProximas = useMemo(() => {
@@ -85,8 +90,8 @@ export const Inicio: React.FC = () => {
       .slice(0, 3);
   }, [contas]);
 
-  // Saldo calculado pela API (RF19): entradas − gastos − contas do mês. Pagar uma
-  // conta não muda o saldo (RF30), e o saldo pode ficar negativo.
+  // Saldo calculado pela API (RF19): entradas − gastos − contas do mês. A conta paga
+  // antes de vencer conta no mês do pagamento (#187), e o saldo pode ficar negativo.
   const entradasFixas = resumo.entradas;
   const totalContasDoMesCentavos = resumo.contas;
   const gastosAnotados = resumo.gastos;
@@ -109,10 +114,20 @@ export const Inicio: React.FC = () => {
   const hojeIso = paraIso(new Date());
   const amanhaIso = paraIso(new Date(Date.now() + 24 * 60 * 60 * 1000));
 
-  // Pontos do gráfico de saldo dia a dia
+  // Pontos do gráfico de saldo dia a dia, incluindo contas a pagar do mês (#189)
   const pontos = useMemo(() => {
-    return saldoPorDia(estado.itens, hoje.dia);
-  }, [estado.itens, hoje.dia]);
+    const contasDoMes = contas
+      .map((c) => ({ conta: c, data: diaDaContaNoSaldo(c) }))
+      .filter(({ data }) => data.startsWith(hoje.mes))
+      .map(({ conta, data }) => ({
+        dia: Number(data.slice(8, 10)),
+        centavos: Math.round(Number(conta.valor) * 100),
+      }));
+    return saldoPorDia(estado.itens, hoje.dia, {
+      contasDoMes,
+      totalContasMesCentavos: totalContasDoMesCentavos,
+    });
+  }, [estado.itens, hoje.dia, hoje.mes, contas, totalContasDoMesCentavos]);
 
   // Últimos valores anotados pelo usuário (mais recentes primeiro)
   const ultimosGastos = useMemo(() => {
@@ -170,22 +185,11 @@ export const Inicio: React.FC = () => {
       return;
     }
 
-    let centavos = 0;
-    if (textoLimpo.includes(',')) {
-      const normalizado = textoLimpo
-        .replace(/\./g, '')
-        .replace(',', '.')
-        .replace(/[^\d.]/g, '');
-      const num = parseFloat(normalizado);
-      centavos = Math.round((Number.isFinite(num) ? num : 0) * 100);
-    } else {
-      const apenasDigitos = textoLimpo.replace(/\D/g, '');
-      const num = parseInt(apenasDigitos, 10);
-      centavos = (Number.isFinite(num) ? num : 0) * 100;
-    }
-
-    if (centavos <= 0) {
-      setAvisoMeta('Digite um valor numérico maior que zero para a meta.');
+    const centavos = parsearValorMonetario(textoLimpo);
+    if (!centavos) {
+      setAvisoMeta(
+        'Digite um valor numérico maior que zero para a meta, por exemplo 2000 ou 2000,50.'
+      );
       return;
     }
 
@@ -194,10 +198,14 @@ export const Inicio: React.FC = () => {
     setAvisoMeta(`Meta de saldo salva: ${formatarMoeda(centavos)}.`);
   };
 
-  // Por extenso: a voz lê "mil duzentos e cinquenta reais", não "R$ 1.250,00" (RF21)
+  const mensagemStatusSaldo = mesSemMovimento
+    ? 'Você ainda não anotou nenhuma entrada ou gasto neste mês.'
+    : mensagemDisponivel(fracao);
+
+  // Por extenso: a voz lê "mil duzentos e cinquenta reais", não "R$ 1.250,00" (RF21 / #195)
   const textoAudio = `Você ainda tem disponível no mês: ${reaisPorExtenso(
     saldoDisponivelCentavos
-  )}. ${mensagemDisponivel(fracao)}`;
+  )}. ${mensagemStatusSaldo}`;
 
   return (
     <div className={styles.pageContainer}>
@@ -253,11 +261,7 @@ export const Inicio: React.FC = () => {
                 />
               </div>
 
-              <p className={styles.textoStatusSaldo}>
-                {mesSemMovimento
-                  ? 'Você ainda não anotou nenhuma entrada ou gasto neste mês.'
-                  : mensagemDisponivel(fracao)}
-              </p>
+              <p className={styles.textoStatusSaldo}>{mensagemStatusSaldo}</p>
 
               {/* Detalhamento didático: De onde sai esse saldo */}
               <div className={styles.origemSaldoBox}>
@@ -337,6 +341,11 @@ export const Inicio: React.FC = () => {
               {carregandoContas ? (
                 <p style={{ color: 'var(--ardosia)', fontSize: 15 }}>
                   Carregando contas cadastradas...
+                </p>
+              ) : erroContas ? (
+                <p style={{ color: 'var(--ardosia)', fontSize: 15 }}>
+                  Não foi possível carregar suas contas agora. Tente atualizar a
+                  página.
                 </p>
               ) : contasMaisProximas.length === 0 ? (
                 <p style={{ color: 'var(--ardosia)', fontSize: 15 }}>
@@ -439,7 +448,7 @@ export const Inicio: React.FC = () => {
                   <input
                     id="input-meta-valor"
                     type="text"
-                    inputMode="numeric"
+                    inputMode="decimal"
                     placeholder={
                       estado.meta > 0
                         ? `Atual: ${formatarMoeda(estado.meta)}`
@@ -614,6 +623,27 @@ export const Inicio: React.FC = () => {
               >
                 Gerenciar acompanhante
               </button>
+              <a
+                href="/privacidade"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navegar('/privacidade');
+                }}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  width: '100%',
+                  minHeight: 48,
+                  marginTop: 8,
+                  color: 'var(--violeta-profundo)',
+                  fontWeight: 700,
+                  fontSize: 16,
+                  textDecoration: 'underline',
+                }}
+              >
+                Privacidade e segurança dos seus dados
+              </a>
             </section>
 
             {/* Minha conta: ativar ou desativar a digital neste aparelho (#203) */}
@@ -659,6 +689,12 @@ export const Inicio: React.FC = () => {
           role="dialog"
           aria-modal="true"
           aria-labelledby="titulo-modal-excluir"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setErroExclusao(null);
+              setGastoParaExcluir(null);
+            }
+          }}
           style={{
             position: 'fixed',
             inset: 0,
@@ -667,6 +703,7 @@ export const Inicio: React.FC = () => {
             alignItems: 'center',
             justifyContent: 'center',
             padding: 16,
+            overflowY: 'auto',
             zIndex: 1000,
           }}
         >
@@ -677,6 +714,9 @@ export const Inicio: React.FC = () => {
               padding: 24,
               maxWidth: 400,
               width: '100%',
+              margin: 'auto',
+              maxHeight: 'calc(100vh - 32px)',
+              overflowY: 'auto',
               display: 'flex',
               flexDirection: 'column',
               gap: 16,

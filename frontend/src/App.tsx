@@ -9,6 +9,7 @@ import { Extrato } from './pages/Extrato/Extrato';
 import { Acompanhante } from './pages/Acompanhante/Acompanhante';
 import { MinhaConta } from './pages/MinhaConta/MinhaConta';
 import { Investimentos } from './pages/Investimentos/Investimentos';
+import { Privacidade } from './pages/Privacidade/Privacidade';
 import { estaAutenticado } from './servicos';
 import { TourAudioProvider } from './components/TourAudio/TourAudioProvider';
 
@@ -24,6 +25,8 @@ function ConteudoRotas() {
     case '/login':
     case '/entrar':
       return <Entrar />;
+    case '/privacidade':
+      return <Privacidade />;
     case '/inicio':
     case '/dashboard':
       return estaAutenticado() ? <Inicio /> : <BoasVindas />;

@@ -7,6 +7,7 @@ import React, {
 } from 'react';
 import { reaisPorExtenso } from '../../utils/valorPorExtenso';
 import {
+  diaDaContaNoSaldo,
   MESES,
   mensagemVencimentoAntigo,
   paraIso,
@@ -21,6 +22,10 @@ import {
   BotaoAudio,
   BarraNavegacao,
   CalendarioVencimentos,
+  SeletorPeriodo,
+  FiltroPeriodo,
+  dataNoPeriodo,
+  formatarNomeMes,
   IconBills,
   IconClock,
   IconAlert,
@@ -35,6 +40,7 @@ import {
 } from '../../components';
 import { useNavegacao } from '../../router';
 import { useTempoReal } from '../../hooks/useTempoReal';
+import { calcularHoje } from '../../servicos/dadosDoMes';
 import {
   ContaSaida,
   listarContas,
@@ -134,6 +140,13 @@ export const Contas: React.FC = () => {
   const [contas, setContas] = useState<ContaSaida[]>([]);
   const [carregando, setCarregando] = useState(true);
   const [filtro, setFiltro] = useState<FiltroStatus>('todas');
+  const mesAtualIso = calcularHoje().mes;
+  const [periodo, setPeriodo] = useState<FiltroPeriodo>(() => ({
+    modo: 'todos',
+    mes: mesAtualIso,
+    dataInicio: '',
+    dataFim: '',
+  }));
   const [visualizacao, setVisualizacao] = useState<'lista' | 'calendario'>(
     'lista'
   );
@@ -300,6 +313,16 @@ export const Contas: React.FC = () => {
           ? `Conta "${atualizada.descricao || 'sem descrição'}" marcada como paga!`
           : `Pagamento da conta "${atualizada.descricao || 'sem descrição'}" desfeito.`
       );
+      // RF26 / #192: conta fixa gera a parcela do mês seguinte no backend; recarrega
+      // em segundo plano para exibi-la imediatamente na lista e no calendário.
+      if (atualizada.recorrente) {
+        try {
+          const listaAtualizada = await listarContas();
+          setContas(listaAtualizada);
+        } catch {
+          // Mantém o estado já atualizado localmente
+        }
+      }
     } catch (e) {
       if (e instanceof ErroApi) {
         setErro(e.detalhe);
@@ -311,29 +334,54 @@ export const Contas: React.FC = () => {
     }
   };
 
+  const contasNoPeriodo = useMemo(() => {
+    return contas.filter((c) => dataNoPeriodo(c.vencimento_em, periodo));
+  }, [contas, periodo]);
+
   const resumo = useMemo(() => {
     let totalAVencer = 0;
     let totalAtraso = 0;
     let totalPago = 0;
 
-    // "A vencer" é o que vence até o fim deste mês: as parcelas dos próximos meses
-    // não entram no dinheiro que a pessoa precisa separar agora (#134)
-    const fimDoMes = fimDoMesAtual();
+    if (periodo.modo === 'todos') {
+      // "A vencer este mês" e "Pagas este mês" usam o mesmo recorte mensal (#134, #193)
+      const fimDoMes = fimDoMesAtual();
+      contas.forEach((c) => {
+        const v = Number(c.valor);
+        if (c.status === 'a_vencer') {
+          if (c.vencimento_em <= fimDoMes) totalAVencer += v;
+        } else if (c.status === 'em_atraso') {
+          totalAtraso += v;
+        }
+      });
+    } else {
+      contasNoPeriodo.forEach((c) => {
+        const v = Number(c.valor);
+        if (c.status === 'a_vencer') totalAVencer += v;
+        else if (c.status === 'em_atraso') totalAtraso += v;
+      });
+    }
+
+    const periodoDasPagas: FiltroPeriodo =
+      periodo.modo === 'todos'
+        ? { ...periodo, modo: 'mes', mes: mesAtualIso }
+        : periodo;
     contas.forEach((c) => {
-      const v = Number(c.valor);
-      if (c.status === 'a_vencer') {
-        if (c.vencimento_em <= fimDoMes) totalAVencer += v;
-      } else if (c.status === 'em_atraso') totalAtraso += v;
-      else if (c.status === 'paga') totalPago += v;
+      if (
+        c.status === 'paga' &&
+        dataNoPeriodo(diaDaContaNoSaldo(c), periodoDasPagas)
+      ) {
+        totalPago += Number(c.valor);
+      }
     });
 
     return { totalAVencer, totalAtraso, totalPago };
-  }, [contas]);
+  }, [contas, contasNoPeriodo, periodo, mesAtualIso]);
 
   const contasFiltradas = useMemo(() => {
-    if (filtro === 'todas') return contas;
-    return contas.filter((c) => c.status === filtro);
-  }, [contas, filtro]);
+    if (filtro === 'todas') return contasNoPeriodo;
+    return contasNoPeriodo.filter((c) => c.status === filtro);
+  }, [contasNoPeriodo, filtro]);
 
   // Agrupamento diário de contas ordenado por vencimento (RF32, critério 1 / #78)
   const contasAgrupadasPorDia = useMemo(() => {
@@ -358,16 +406,41 @@ export const Contas: React.FC = () => {
     return contasAgrupadasPorDia;
   }, [contasAgrupadasPorDia, visualizacao, diaSelecionado]);
 
+  const rotulosResumo = useMemo(() => {
+    if (periodo.modo === 'mes') {
+      return {
+        aVencer: 'A vencer no mês',
+        emAtraso: 'Em atraso no mês',
+        pagas: 'Pagas no mês',
+        periodoAudio: `em ${formatarNomeMes(periodo.mes)}`,
+      };
+    }
+    if (periodo.modo === 'datas') {
+      return {
+        aVencer: 'A vencer no período',
+        emAtraso: 'Em atraso no período',
+        pagas: 'Pagas no período',
+        periodoAudio: 'no período selecionado',
+      };
+    }
+    return {
+      aVencer: 'A vencer este mês',
+      emAtraso: 'Em Atraso',
+      pagas: 'Pagas este mês',
+      periodoAudio: 'este mês',
+    };
+  }, [periodo.modo, periodo.mes]);
+
   const textoResumoAudio = useMemo(() => {
     // Valores em reais; a voz lê por extenso (RF21)
     const falar = (reais: number) =>
       reaisPorExtenso(Math.round((Number.isFinite(reais) ? reais : 0) * 100));
-    return `Você tem ${falar(resumo.totalAVencer)} a vencer este mês, ${
+    return `Você tem ${falar(resumo.totalAVencer)} a vencer ${rotulosResumo.periodoAudio}, ${
       resumo.totalAtraso > 0
         ? `${falar(resumo.totalAtraso)} em atraso`
         : 'nenhuma conta em atraso'
-    }, e ${falar(resumo.totalPago)} já pagos no Vero.`;
-  }, [resumo]);
+    }, e ${falar(resumo.totalPago)} já pagos ${rotulosResumo.periodoAudio} no Vero.`;
+  }, [resumo, rotulosResumo.periodoAudio]);
 
   return (
     <div className={styles.pageContainer}>
@@ -411,26 +484,41 @@ export const Contas: React.FC = () => {
           </div>
         )}
 
+        {!modoCadastro && (
+          <SeletorPeriodo
+            valor={periodo}
+            aoAlterar={(novo) => {
+              setPeriodo(novo);
+              setDiaSelecionado(null);
+            }}
+            mesAtual={mesAtualIso}
+            permitirTodos
+            rotuloRegiao="Filtrar contas por período"
+          />
+        )}
+
         <section
           className={styles.gridResumo}
           aria-label="Resumo geral das contas"
         >
           <div className={styles.cardResumo}>
-            <span className={styles.rotuloResumo}>A vencer este mês</span>
+            <span className={styles.rotuloResumo}>{rotulosResumo.aVencer}</span>
             <span className={`${styles.valorResumo} ${styles.destaqueAVencer}`}>
               {formatarMoeda(resumo.totalAVencer)}
             </span>
           </div>
 
           <div className={styles.cardResumo}>
-            <span className={styles.rotuloResumo}>Em Atraso</span>
+            <span className={styles.rotuloResumo}>
+              {rotulosResumo.emAtraso}
+            </span>
             <span className={`${styles.valorResumo} ${styles.destaqueAtraso}`}>
               {formatarMoeda(resumo.totalAtraso)}
             </span>
           </div>
 
           <div className={styles.cardResumo}>
-            <span className={styles.rotuloResumo}>Já Pagas</span>
+            <span className={styles.rotuloResumo}>{rotulosResumo.pagas}</span>
             <span className={`${styles.valorResumo} ${styles.destaquePaga}`}>
               {formatarMoeda(resumo.totalPago)}
             </span>
@@ -639,6 +727,9 @@ export const Contas: React.FC = () => {
                     setValorDigitado('');
                     setDescricao('');
                     setRecorrente(false);
+                    setParcelada(false);
+                    setNumeroParcelas(2);
+                    setErro(null);
                   }}
                   disabled={salvando}
                   fullWidth
@@ -665,7 +756,7 @@ export const Contas: React.FC = () => {
                   className={`${styles.btnFiltro} ${filtro === 'todas' ? styles.btnFiltroAtivo : ''}`}
                   onClick={() => setFiltro('todas')}
                 >
-                  Todas ({contas.length})
+                  Todas ({contasNoPeriodo.length})
                 </button>
                 <button
                   type="button"
@@ -675,7 +766,11 @@ export const Contas: React.FC = () => {
                   onClick={() => setFiltro('a_vencer')}
                 >
                   <IconClock size={16} /> A vencer (
-                  {contas.filter((c) => c.status === 'a_vencer').length})
+                  {
+                    contasNoPeriodo.filter((c) => c.status === 'a_vencer')
+                      .length
+                  }
+                  )
                 </button>
                 <button
                   type="button"
@@ -685,7 +780,11 @@ export const Contas: React.FC = () => {
                   onClick={() => setFiltro('em_atraso')}
                 >
                   <IconAlert size={16} /> Em atraso (
-                  {contas.filter((c) => c.status === 'em_atraso').length})
+                  {
+                    contasNoPeriodo.filter((c) => c.status === 'em_atraso')
+                      .length
+                  }
+                  )
                 </button>
                 <button
                   type="button"
@@ -695,7 +794,7 @@ export const Contas: React.FC = () => {
                   onClick={() => setFiltro('paga')}
                 >
                   <IconCheck size={16} /> Pagas (
-                  {contas.filter((c) => c.status === 'paga').length})
+                  {contasNoPeriodo.filter((c) => c.status === 'paga').length})
                 </button>
               </div>
 
@@ -745,6 +844,13 @@ export const Contas: React.FC = () => {
                   contas={contasFiltradas}
                   diaSelecionado={diaSelecionado}
                   aoSelecionarDia={setDiaSelecionado}
+                  mesInicial={periodo.modo === 'mes' ? periodo.mes : undefined}
+                  aoMudarMes={(novoMes) => {
+                    if (periodo.modo === 'mes') {
+                      setPeriodo((ant) => ({ ...ant, mes: novoMes }));
+                      setDiaSelecionado(null);
+                    }
+                  }}
                 />
                 {diaSelecionado && (
                   <div className={styles.barraDiaSelecionado}>
@@ -995,6 +1101,9 @@ export const Contas: React.FC = () => {
           role="dialog"
           aria-modal="true"
           aria-labelledby="titulo-modal-excluir-conta"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setContaParaExcluir(null);
+          }}
           style={{
             position: 'fixed',
             inset: 0,
@@ -1003,6 +1112,7 @@ export const Contas: React.FC = () => {
             alignItems: 'center',
             justifyContent: 'center',
             padding: 16,
+            overflowY: 'auto',
             zIndex: 1000,
           }}
         >
@@ -1013,6 +1123,9 @@ export const Contas: React.FC = () => {
               padding: 24,
               maxWidth: 420,
               width: '100%',
+              margin: 'auto',
+              maxHeight: 'calc(100vh - 32px)',
+              overflowY: 'auto',
               boxShadow: '0 12px 36px rgba(0,0,0,0.2)',
             }}
           >
@@ -1049,7 +1162,7 @@ export const Contas: React.FC = () => {
                 style={{
                   minHeight: 50,
                   borderRadius: 14,
-                  backgroundColor: '#EF4444',
+                  backgroundColor: '#B91C1C',
                   color: '#FFFFFF',
                   fontWeight: 700,
                   fontSize: 16,
